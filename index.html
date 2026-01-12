@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Deriv Digit Diff Bot</title>
+<style>
+body{
+  background:#0b1220;
+  color:#fff;
+  font-family:Arial, sans-serif;
+  margin:0;
+  padding:20px;
+}
+.container{
+  max-width:1100px;
+  margin:auto;
+}
+.card{
+  background:#121a2f;
+  padding:15px;
+  border-radius:10px;
+  margin-bottom:15px;
+}
+h2,h3{margin-top:0}
+input,select,button{
+  padding:8px;
+  margin:5px 0;
+  width:100%;
+  border-radius:5px;
+  border:none;
+}
+button{
+  background:#2563eb;
+  color:#fff;
+  cursor:pointer;
+}
+button:hover{opacity:.85}
+.status{
+  padding:5px 10px;
+  border-radius:5px;
+  display:inline-block;
+}
+.connected{background:#16a34a}
+.disconnected{background:#dc2626}
+pre{
+  background:#020617;
+  padding:10px;
+  height:200px;
+  overflow:auto;
+  font-size:12px;
+}
+.grid{
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(250px,1fr));
+  gap:15px;
+}
+</style>
+</head>
+
+<body>
+<div class="container">
+
+<h2>🤖 Deriv Digit Differ Bot</h2>
+
+<!-- CONNECTION -->
+<div class="card">
+  <h3>🔑 Connection</h3>
+  <input id="token" placeholder="Deriv API Token">
+  <span id="connectionStatus" class="status disconnected">Disconnected</span>
+  <button onclick="startBot()">Start Bot</button>
+  <button onclick="stopBot()">Stop Bot</button>
+</div>
+
+<div class="grid">
+
+<!-- SETTINGS -->
+<div class="card">
+  <h3>⚙ Settings</h3>
+  <label>Market</label>
+  <select id="symbol">
+    <option value="R_10">Volatility 10</option>
+    <option value="R_25">Volatility 25</option>
+    <option value="R_50">Volatility 50</option>
+    <option value="R_75">Volatility 75</option>
+    <option value="R_100">Volatility 100</option>
+  </select>
+
+  <label>Stake ($)</label>
+  <input id="stake" type="number" value="1">
+
+  <label>Manual Digit</label>
+  <input id="digit" type="number" min="0" max="9" value="5">
+
+  <label>
+    <input type="checkbox" id="autoDigit" checked>
+    Auto-select Best Digit
+  </label>
+</div>
+
+<!-- LIVE PRICE -->
+<div class="card">
+  <h3>📈 Live Price</h3>
+  Market: <b id="symbolView">-</b><br>
+  Price: <b id="livePrice">-</b><br>
+  <span id="lastDigit">Digit: -</span>
+</div>
+
+<!-- DASHBOARD -->
+<div class="card">
+  <h3>📊 Dashboard</h3>
+  <div id="dashboard">Waiting…</div>
+</div>
+
+</div>
+
+<!-- TICK BY TICK -->
+<div class="card">
+  <h3>📍 Tick by Tick</h3>
+  Ticks: <b id="tickCount">0</b> |
+  Last Digit: <b id="tickDigit">-</b>
+  <pre id="tickLog"></pre>
+</div>
+
+<!-- LOG -->
+<div class="card">
+  <h3>🧾 Bot Log</h3>
+  <pre id="log"></pre>
+</div>
+
+</div>
+
+<script>
+/************* CONFIG *************/
+const APP_ID = 110551;
+const markets = ["R_10","R_25","R_50","R_75","R_100"];
+const MAX_TRADES_PER_MARKET = 5;
+
+/************* STATE *************/
+let ws, botRunning=false, tradeInProgress=false;
+let currentMarket, marketTradeCount=0;
+let digitHistory=[], tickCounter=0;
+let totalTrades=0, wins=0, losses=0, profit=0;
+
+/************* UI HELPERS *************/
+function log(msg){
+  const l=document.getElementById("log");
+  l.textContent+=msg+"\n";
+  l.scrollTop=l.scrollHeight;
+}
+
+function updateDashboard(best="-"){
+  const wr=totalTrades?((wins/totalTrades)*100).toFixed(2):0;
+  document.getElementById("dashboard").innerHTML=`
+    Market: <b>${currentMarket}</b><br>
+    Trades (this market): ${marketTradeCount}/${MAX_TRADES_PER_MARKET}<br>
+    Total Trades: ${totalTrades}<br>
+    Wins: ${wins} | Losses: ${losses}<br>
+    Win Rate: ${wr}%<br>
+    Profit: ${profit.toFixed(2)} USD<br>
+    Best Digit: <b>${best}</b>
+  `;
+}
+
+function logTick(price,digit){
+  tickCounter++;
+  document.getElementById("tickCount").textContent=tickCounter;
+  document.getElementById("tickDigit").textContent=digit;
+  const t=document.getElementById("tickLog");
+  t.textContent+=`${tickCounter}. ${price} → ${digit}\n`;
+  t.scrollTop=t.scrollHeight;
+}
+
+/************* BOT *************/
+function startBot(){
+  if(botRunning) return;
+  const token=document.getElementById("token").value.trim();
+  if(!token) return alert("Enter API token");
+
+  botRunning=true;
+  currentMarket=document.getElementById("symbol").value;
+  marketTradeCount=0;
+  digitHistory=[];
+
+  ws=new WebSocket(`wss://ws.derivws.com/websockets/v3?app_id=${APP_ID}`);
+  ws.onopen=()=>ws.send(JSON.stringify({authorize:token}));
+
+  ws.onmessage=e=>{
+    const d=JSON.parse(e.data);
+
+    if(d.msg_type==="authorize"){
+      document.getElementById("connectionStatus").textContent="Connected";
+      document.getElementById("connectionStatus").className="status connected";
+      subscribe(currentMarket);
+      log("Authorized ✔");
+    }
+
+    if(d.msg_type==="tick"){
+      const p=d.tick.quote;
+      const digit=+p.toString().slice(-1);
+
+      document.getElementById("livePrice").textContent=p;
+      document.getElementById("lastDigit").textContent="Digit: "+digit;
+      document.getElementById("symbolView").textContent=d.tick.symbol;
+
+      logTick(p,digit);
+
+      digitHistory.push(digit);
+      if(digitHistory.length>50) digitHistory.shift();
+
+      const best=getBestDigit();
+      updateDashboard(best);
+
+      if(!tradeInProgress && best!==null && marketTradeCount<MAX_TRADES_PER_MARKET){
+        placeTrade(best);
+      }
+
+      if(marketTradeCount>=MAX_TRADES_PER_MARKET && !tradeInProgress){
+        switchMarket();
+      }
+    }
+
+    if(d.msg_type==="buy"){
+      tradeInProgress=true;
+      ws.send(JSON.stringify({
+        proposal_open_contract:1,
+        contract_id:d.buy.contract_id,
+        subscribe:1
+      }));
+    }
+
+    if(d.msg_type==="proposal_open_contract" && d.proposal_open_contract.is_sold){
+      tradeInProgress=false;
+      marketTradeCount++;
+      totalTrades++;
+      profit+=d.proposal_open_contract.profit;
+      d.proposal_open_contract.status==="won"?wins++:losses++;
+    }
+
+    if(d.error) log("Error: "+d.error.message);
+  };
+}
+
+function subscribe(sym){
+  ws.send(JSON.stringify({ticks:sym,subscribe:1}));
+  log("Subscribed to "+sym);
+}
+
+function getBestDigit(){
+  if(digitHistory.length<30) return null;
+  let f=Array(10).fill(0);
+  digitHistory.forEach(d=>f[d]++);
+  return f.indexOf(Math.min(...f));
+}
+
+function placeTrade(d){
+  const stake=+document.getElementById("stake").value;
+  if(!document.getElementById("autoDigit").checked)
+    d=+document.getElementById("digit").value;
+
+  ws.send(JSON.stringify({
+    buy:1,
+    price:stake,
+    parameters:{
+      amount:stake,
+      basis:"stake",
+      contract_type:"DIGITDIFF",
+      currency:"USD",
+      duration:1,
+      duration_unit:"t",
+      symbol:currentMarket,
+      barrier:d
+    }
+  }));
+  log(`Trade → ${currentMarket} ≠ ${d}`);
+}
+
+function switchMarket(){
+  let m;
+  do{
+    m=markets[Math.floor(Math.random()*markets.length)];
+  }while(m===currentMarket);
+
+  currentMarket=m;
+  marketTradeCount=0;
+  digitHistory=[];
+  ws.send(JSON.stringify({forget_all:"ticks"}));
+  subscribe(m);
+  log("🔁 Switched market to "+m);
+}
+
+function stopBot(){
+  botRunning=false;
+  tradeInProgress=false;
+  if(ws) ws.close();
+  document.getElementById("connectionStatus").textContent="Disconnected";
+  document.getElementById("connectionStatus").className="status disconnected";
+  log("Bot stopped ❌");
+}
+</script>
+
+</body>
+</html>
